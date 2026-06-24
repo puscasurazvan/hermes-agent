@@ -2182,6 +2182,19 @@ DEFAULT_CONFIG = {
         # worker process (if still running host-locally) is terminated
         # before the reclaim.  0 disables stale detection entirely.
         "dispatch_stale_timeout_seconds": 14400,
+        # Live board dashboard: a single message the gateway keeps pinned in a
+        # chat channel and edits in place each tick with the current fleet
+        # status (in-progress / needs-review / queued across all boards).
+        # Opt-in — set enabled: true and point it at a channel. ``channel_name``
+        # is resolved against the platform's channels at runtime; ``channel``
+        # (an explicit chat/channel id) overrides the name lookup when set.
+        "dashboard": {
+            "enabled": False,
+            "platform": "discord",
+            "channel_name": "playground",
+            "channel": "",
+            "interval_seconds": 120,
+        },
     },
 
     # execute_code settings — controls the tool used for programmatic tool calls.

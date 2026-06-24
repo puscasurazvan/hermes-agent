@@ -2416,6 +2416,23 @@ class BasePlatformAdapter(ABC):
         """
         return False
 
+    async def pin_message(self, chat_id: str, message_id: str) -> bool:
+        """Pin a previously sent message in its channel.
+
+        Optional — platforms without a pin API return ``False`` and callers
+        treat the message as unpinned-but-present. Used by the kanban
+        dashboard watcher to keep its live status message pinned.
+        """
+        return False
+
+    async def find_channel_id_by_name(self, name: str) -> Optional[str]:
+        """Resolve a human channel name to its platform channel id.
+
+        Optional — platforms without name-addressable channels return
+        ``None`` and callers fall back to an explicitly configured id.
+        """
+        return None
+
     def _get_ephemeral_system_ttl_default(self) -> int:
         """Read ``display.ephemeral_system_ttl`` from config.
 

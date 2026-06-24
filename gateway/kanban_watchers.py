@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -21,6 +22,80 @@ from typing import Any, Optional
 # Match the logger run.py uses (logging.getLogger(__name__) where __name__ ==
 # "gateway.run") so extracted log records keep their original logger name.
 logger = logging.getLogger("gateway.run")
+
+
+# Presentation table for Kanban terminal events. One entry drives BOTH the
+# plain-text fallback (Telegram/Signal/WhatsApp/etc.) and the Discord embed
+# card, so the two never drift. ``color`` is an RGB int for the embed sidebar.
+_KANBAN_EVENT_STYLE = {
+    "claimed": {"emoji": "🛠", "title": "Working on it", "text_label": "working on it", "color": 0x1ABC9C},
+    "completed": {"emoji": "✔", "title": "Done", "text_label": "done", "color": 0x2ECC71},
+    "blocked": {"emoji": "⏸", "title": "Blocked — needs your input", "text_label": "blocked", "color": 0xF1C40F},
+    "gave_up": {"emoji": "✖", "title": "Gave up", "text_label": "gave up", "color": 0xE74C3C},
+    "crashed": {"emoji": "✖", "title": "Worker crashed", "text_label": "crashed", "color": 0xC0392B},
+    "timed_out": {"emoji": "⏱", "title": "Timed out", "text_label": "timed out", "color": 0xE67E22},
+}
+
+_KANBAN_URL_RE = re.compile(r"https?://[^\s<>()]+")
+
+
+def _kanban_link_label(url: str) -> str:
+    """Human label for a URL surfaced in an event (e.g. a PR link in a reason)."""
+    pull = re.search(r"/pull/(\d+)", url)
+    if pull:
+        return f"Open PR #{pull.group(1)}"
+    numbered = re.search(r"/(?:issues|merge_requests|-/merge_requests)/(\d+)", url)
+    if numbered:
+        return f"Open #{numbered.group(1)}"
+    return "Open link"
+
+
+def _kanban_event_embed(
+    *,
+    kind: str,
+    task_id: str,
+    title: str,
+    worker: Optional[str],
+    board: Optional[str],
+    detail: str,
+) -> Optional[dict]:
+    """Build a platform-agnostic embed spec for a Kanban terminal event.
+
+    The Discord adapter renders this as a status-colored card; platforms that
+    don't understand ``kanban_embed`` ignore it and show the plain-text
+    fallback message instead. Returns ``None`` for unknown event kinds.
+    """
+    style = _KANBAN_EVENT_STYLE.get(kind)
+    if style is None:
+        return None
+
+    description = f"**{title}**"
+    if detail:
+        description += f"\n{detail}"
+
+    fields: list[dict] = []
+    if worker:
+        fields.append({"name": "Worker", "value": f"@{worker}", "inline": True})
+    fields.append({"name": "Task", "value": f"`{task_id}`", "inline": True})
+    if board:
+        fields.append({"name": "Board", "value": str(board), "inline": True})
+
+    # Surface any URLs the worker left in the reason/handoff (commonly a PR or
+    # review link) as clickable markdown links — the "what do I do next" cue.
+    links = [
+        f"[{_kanban_link_label(url)}]({url})"
+        for url in _KANBAN_URL_RE.findall(detail or "")[:3]
+    ]
+    if links:
+        fields.append({"name": "Links", "value": " · ".join(links), "inline": False})
+
+    return {
+        "title": f"{style['emoji']} {style['title']}",
+        "description": description[:4096],
+        "color": style["color"],
+        "fields": fields,
+        "footer": "Hermes Kanban",
+    }
 
 
 class GatewayKanbanWatchersMixin:
@@ -77,6 +152,12 @@ class GatewayKanbanWatchersMixin:
             return
 
         TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out")
+        # Events we deliver to subscribers. ``claimed`` is non-terminal — it
+        # fires the "Working on it" card when a worker picks the task up, then
+        # the subscription stays alive (see the unsub-on-done logic below) so
+        # the matching terminal card still lands. A respawn re-emits ``claimed``
+        # and the user correctly sees "Working on it" again.
+        NOTIFY_KINDS = ("claimed",) + TERMINAL_KINDS
         # Subscriptions are removed only when the task reaches a truly final
         # status (done / archived). We used to also unsub on any terminal
         # event kind (gave_up / crashed / timed_out / blocked), but that
@@ -184,7 +265,7 @@ class GatewayKanbanWatchersMixin:
                                     platform=sub["platform"],
                                     chat_id=sub["chat_id"],
                                     thread_id=sub.get("thread_id") or "",
-                                    kinds=TERMINAL_KINDS,
+                                    kinds=NOTIFY_KINDS,
                                 )
                                 if not events:
                                     continue
@@ -242,57 +323,62 @@ class GatewayKanbanWatchersMixin:
                         # chat subscribes to many tasks) legible at a glance.
                         who = (task.assignee if task and task.assignee else None)
                         tag = f"@{who} " if who else ""
+                        style = _KANBAN_EVENT_STYLE.get(kind)
+                        if style is None:
+                            continue
+
+                        # Per-kind human detail (the worker's handoff, the
+                        # block reason, the failure cause). Shared by the
+                        # plain-text fallback and the Discord embed below.
+                        detail = ""
                         if kind == "completed":
                             # Prefer the run's summary (the worker's
-                            # intentional human-facing handoff, carried
-                            # in the event payload), then fall back to
+                            # intentional human-facing handoff, carried in
+                            # the event payload), then fall back to
                             # task.result for legacy rows written before
                             # runs shipped.
-                            handoff = ""
-                            payload_summary = None
                             if ev.payload and ev.payload.get("summary"):
-                                payload_summary = str(ev.payload["summary"])
-                            if payload_summary:
-                                lines = payload_summary.strip().splitlines()
-                                h = lines[0][:200] if lines else payload_summary[:200]
-                                handoff = f"\n{h}"
+                                summary = str(ev.payload["summary"]).strip()
+                                lines = summary.splitlines()
+                                detail = lines[0][:200] if lines else summary[:200]
                             elif task and task.result:
-                                lines = task.result.strip().splitlines()
-                                r = lines[0][:160] if lines else task.result[:160]
-                                handoff = f"\n{r}"
-                            msg = (
-                                f"✔ {tag}Kanban {sub['task_id']} done"
-                                f" — {title}{handoff}"
-                            )
+                                result = task.result.strip()
+                                lines = result.splitlines()
+                                detail = lines[0][:160] if lines else result[:160]
                         elif kind == "blocked":
-                            reason = ""
                             if ev.payload and ev.payload.get("reason"):
-                                reason = f": {str(ev.payload['reason'])[:160]}"
-                            msg = f"⏸ {tag}Kanban {sub['task_id']} blocked{reason}"
+                                detail = str(ev.payload["reason"])[:300]
                         elif kind == "gave_up":
-                            err = ""
+                            detail = "Gave up after repeated spawn failures."
                             if ev.payload and ev.payload.get("error"):
-                                err = f"\n{str(ev.payload['error'])[:200]}"
-                            msg = (
-                                f"✖ {tag}Kanban {sub['task_id']} gave up "
-                                f"after repeated spawn failures{err}"
-                            )
+                                detail += f"\n{str(ev.payload['error'])[:200]}"
                         elif kind == "crashed":
-                            msg = (
-                                f"✖ {tag}Kanban {sub['task_id']} worker crashed "
-                                f"(pid gone); dispatcher will retry"
-                            )
+                            detail = "Worker process vanished (pid gone); dispatcher will retry."
                         elif kind == "timed_out":
                             limit = 0
                             if ev.payload and ev.payload.get("limit_seconds"):
                                 limit = int(ev.payload["limit_seconds"])
-                            msg = (
-                                f"⏱ {tag}Kanban {sub['task_id']} timed out "
-                                f"(max_runtime={limit}s); will retry"
-                            )
-                        else:
-                            continue
-                        metadata: dict[str, Any] = {}
+                            detail = f"Exceeded max_runtime ({limit}s); will retry."
+
+                        # Plain-text fallback for platforms without embeds.
+                        # Always carries the task title so a human can tell
+                        # what the ping is about — not just the opaque id.
+                        detail_suffix = f"\n{detail}" if detail else ""
+                        msg = (
+                            f"{style['emoji']} {tag}Kanban {sub['task_id']} "
+                            f"{style['text_label']} — {title}{detail_suffix}"
+                        )
+
+                        metadata: dict[str, Any] = {
+                            "kanban_embed": _kanban_event_embed(
+                                kind=kind,
+                                task_id=sub["task_id"],
+                                title=title,
+                                worker=who,
+                                board=board_slug,
+                                detail=detail,
+                            ),
+                        }
                         if sub.get("thread_id"):
                             metadata["thread_id"] = sub["thread_id"]
                         sub_key = (
@@ -555,6 +641,222 @@ class GatewayKanbanWatchersMixin:
                     "kanban notifier: artifact upload (%s) failed: %s",
                     path, exc,
                 )
+
+    # ------------------------------------------------------------------
+    # Live board dashboard — a single pinned message, edited in place each
+    # tick with the current fleet status across all boards. Pure DB read;
+    # no task tools / gating involved.
+    # ------------------------------------------------------------------
+
+    def _kanban_dashboard_state_path(self) -> Path:
+        from hermes_constants import get_hermes_home
+        return get_hermes_home() / "kanban_dashboard_state.json"
+
+    def _read_kanban_dashboard_state(self) -> dict:
+        try:
+            path = self._kanban_dashboard_state_path()
+            if not path.exists():
+                return {}
+            import json
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_kanban_dashboard_state(self, state: dict) -> None:
+        try:
+            from utils import atomic_json_write
+            atomic_json_write(self._kanban_dashboard_state_path(), state, indent=None)
+        except Exception as exc:
+            logger.debug("kanban dashboard: state write failed: %s", exc)
+
+    def _collect_kanban_dashboard_rows(self) -> dict:
+        """Read every board and bucket active tasks for the dashboard.
+
+        Returns ``{"running": [...], "attention": [...], "ready": N,
+        "scheduled": N}`` where each row is a dict with title/assignee/board.
+        Mirrors the notifier's board-dedup loop so multi-board installs are
+        covered and a duplicate slug→DB mapping is only counted once.
+        """
+        from hermes_cli import kanban_db as _kb
+
+        running: list[dict] = []
+        attention: list[dict] = []
+        ready_count = 0
+        scheduled_count = 0
+
+        try:
+            boards = _kb.list_boards(include_archived=False)
+        except Exception:
+            boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+        seen_db_paths: set[str] = set()
+        for board_meta in boards:
+            slug = board_meta.get("slug") or _kb.DEFAULT_BOARD
+            db_path = board_meta.get("db_path")
+            try:
+                resolved = str(Path(db_path).expanduser().resolve()) if db_path else str(_kb.kanban_db_path(slug).resolve())
+            except Exception:
+                resolved = f"slug:{slug}"
+            if resolved in seen_db_paths:
+                continue
+            seen_db_paths.add(resolved)
+            try:
+                conn = _kb.connect(board=slug)
+            except Exception as exc:
+                logger.debug("kanban dashboard: cannot open board %s: %s", slug, exc)
+                continue
+            try:
+                for task in _kb.list_tasks(conn, status="running"):
+                    running.append({"title": task.title, "assignee": task.assignee, "board": slug})
+                for status in ("review", "blocked"):
+                    for task in _kb.list_tasks(conn, status=status):
+                        attention.append({
+                            "title": task.title,
+                            "assignee": task.assignee,
+                            "board": slug,
+                            "status": status,
+                            "reason": (task.result or "")[:80] if status == "review" else "",
+                        })
+                ready_count += len(_kb.list_tasks(conn, status="ready"))
+                scheduled_count += len(_kb.list_tasks(conn, status="scheduled"))
+            except Exception as exc:
+                logger.debug("kanban dashboard: board %s read failed: %s", slug, exc)
+            finally:
+                conn.close()
+
+        return {
+            "running": running,
+            "attention": attention,
+            "ready": ready_count,
+            "scheduled": scheduled_count,
+        }
+
+    def _render_kanban_dashboard(self, data: dict, *, updated_hint: str) -> str:
+        """Render the collected board status as a Discord-markdown message."""
+        def _line(row: dict) -> str:
+            who = f"@{row['assignee']}" if row.get("assignee") else "unassigned"
+            title = (row.get("title") or "(untitled)").strip()
+            if len(title) > 80:
+                title = title[:77] + "…"
+            suffix = f" · `{row['board']}`" if row.get("board") else ""
+            reason = row.get("reason")
+            if reason:
+                suffix += f" — {reason.strip()}"
+            return f"• {who} — {title}{suffix}"
+
+        def _section(rows: list[dict], cap: int = 15) -> list[str]:
+            shown = [_line(r) for r in rows[:cap]]
+            if len(rows) > cap:
+                shown.append(f"• …and {len(rows) - cap} more")
+            return shown
+
+        running = data.get("running", [])
+        attention = data.get("attention", [])
+        ready = data.get("ready", 0)
+        scheduled = data.get("scheduled", 0)
+
+        lines = [f"## 📋 Kanban board — updated {updated_hint}", ""]
+        lines.append(f"**🛠 In progress ({len(running)})**")
+        lines.extend(_section(running) if running else ["• Nothing in progress right now."])
+        lines.append("")
+        lines.append(f"**⏸ Needs review / blocked ({len(attention)})**")
+        lines.extend(_section(attention) if attention else ["• Nothing waiting."])
+        lines.append("")
+        lines.append(f"**📋 Queued:** {ready} ready · {scheduled} scheduled")
+        return "\n".join(lines)
+
+    async def _kanban_dashboard_watcher(self) -> None:
+        """Maintain one pinned, auto-updating board-status message in a channel.
+
+        Opt-in via ``kanban.dashboard.enabled``. Resolves the target channel
+        (by explicit id or by name), then every ``interval_seconds`` re-reads
+        the board(s) and edits the same message in place (creating + pinning it
+        on first run). All DB work runs in a thread so the event loop never
+        blocks on the WAL lock.
+        """
+        try:
+            from hermes_cli.config import load_config
+            from gateway.config import Platform as _Platform
+        except Exception:
+            logger.warning("kanban dashboard: config not importable; disabled")
+            return
+
+        cfg = (load_config().get("kanban") or {}).get("dashboard") or {}
+        if not cfg.get("enabled"):
+            return
+        platform_str = str(cfg.get("platform") or "discord").lower()
+        channel_name = cfg.get("channel_name") or "playground"
+        explicit_channel = str(cfg.get("channel") or "").strip()
+        try:
+            interval = max(30, int(cfg.get("interval_seconds") or 120))
+        except (TypeError, ValueError):
+            interval = 120
+        try:
+            plat = _Platform(platform_str)
+        except ValueError:
+            logger.warning("kanban dashboard: unknown platform %r; disabled", platform_str)
+            return
+
+        logger.info(
+            "kanban dashboard: enabled for %s #%s every %ds",
+            platform_str, explicit_channel or channel_name, interval,
+        )
+
+        while self._running:
+            try:
+                adapter = self.adapters.get(plat)
+                if adapter is None:
+                    # Platform not connected yet — retry next tick.
+                    pass
+                else:
+                    channel_id = explicit_channel
+                    if not channel_id:
+                        channel_id = await adapter.find_channel_id_by_name(channel_name) or ""
+                    if not channel_id:
+                        logger.debug(
+                            "kanban dashboard: channel %r not found on %s yet",
+                            channel_name, platform_str,
+                        )
+                    else:
+                        data = await asyncio.to_thread(self._collect_kanban_dashboard_rows)
+                        updated_hint = time.strftime("%H:%M")
+                        content = self._render_kanban_dashboard(data, updated_hint=updated_hint)
+                        await self._upsert_kanban_dashboard(
+                            adapter, platform_str, channel_id, content,
+                        )
+            except Exception as exc:
+                logger.warning("kanban dashboard tick failed: %s", exc)
+            for _ in range(interval):
+                if not self._running:
+                    return
+                await asyncio.sleep(1)
+
+    async def _upsert_kanban_dashboard(
+        self, adapter: Any, platform_str: str, channel_id: str, content: str,
+    ) -> None:
+        """Edit the pinned dashboard message in place, or create + pin it."""
+        state = self._read_kanban_dashboard_state()
+        key = f"{platform_str}:{channel_id}"
+        existing = (state.get(key) or {}).get("message_id")
+
+        if existing:
+            result = await adapter.edit_message(channel_id, str(existing), content)
+            if getattr(result, "success", False):
+                return
+            # Message was deleted / unreachable — fall through to a fresh post.
+            logger.debug("kanban dashboard: edit of %s failed; reposting", existing)
+
+        result = await adapter.send(channel_id, content)
+        new_id = getattr(result, "message_id", None)
+        if not new_id:
+            logger.debug("kanban dashboard: send returned no message id")
+            return
+        try:
+            await adapter.pin_message(channel_id, str(new_id))
+        except Exception as exc:
+            logger.debug("kanban dashboard: pin failed (non-fatal): %s", exc)
+        state[key] = {"message_id": str(new_id)}
+        self._write_kanban_dashboard_state(state)
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.
