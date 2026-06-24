@@ -1681,6 +1681,36 @@ class DiscordAdapter(BasePlatformAdapter):
             elif outcome == ProcessingOutcome.FAILURE:
                 await self._add_reaction(message, "❌")
 
+    def _build_discord_embed(self, spec: Optional[Dict[str, Any]]) -> Optional[Any]:
+        """Convert a platform-agnostic embed spec into a ``discord.Embed``.
+
+        Returns ``None`` when discord.py is unavailable or the spec is empty/
+        malformed, so callers transparently fall back to plain text. Field
+        values are clamped to Discord's documented embed limits.
+        """
+        if not (DISCORD_AVAILABLE and discord and isinstance(spec, dict)):
+            return None
+        try:
+            embed = discord.Embed(
+                title=(str(spec.get("title", ""))[:256] or None),
+                description=(str(spec.get("description", ""))[:4096] or None),
+                color=spec.get("color"),
+            )
+            for field in (spec.get("fields") or []):
+                name = str(field.get("name", ""))[:256]
+                value = str(field.get("value", ""))[:1024]
+                if name and value:
+                    embed.add_field(
+                        name=name, value=value, inline=bool(field.get("inline", False)),
+                    )
+            footer = spec.get("footer")
+            if footer:
+                embed.set_footer(text=str(footer)[:2048])
+            return embed
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("[%s] Failed to build Kanban embed: %s", self.name, exc)
+            return None
+
     async def send(
         self,
         chat_id: str,
@@ -1724,6 +1754,27 @@ class DiscordAdapter(BasePlatformAdapter):
             # Forum channels reject channel.send() — create a thread post instead.
             if self._is_forum_parent(channel):
                 return await self._send_to_forum(channel, content)
+
+            # Kanban terminal events carry a structured embed spec. Render it
+            # as a status-colored card. On any failure, fall through to the
+            # plain-text ``content`` path so a notification still lands.
+            embed_spec = metadata.get("kanban_embed") if metadata else None
+            embed_obj = self._build_discord_embed(embed_spec) if embed_spec else None
+            if embed_obj is not None:
+                try:
+                    sent = await channel.send(embed=embed_obj)
+                    target_id = thread_id or chat_id
+                    self._last_self_message_id[target_id] = str(sent.id)
+                    return SendResult(
+                        success=True,
+                        message_id=str(sent.id),
+                        raw_response={"message_ids": [str(sent.id)]},
+                    )
+                except Exception as embed_exc:
+                    logger.warning(
+                        "[%s] Kanban embed send failed (%s); falling back to text",
+                        self.name, embed_exc,
+                    )
 
             # Format and split message if needed
             formatted = self.format_message(content)
@@ -1937,6 +1988,37 @@ class DiscordAdapter(BasePlatformAdapter):
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to edit Discord message %s: %s", self.name, message_id, e, exc_info=True)
             return SendResult(success=False, error=str(e))
+
+    async def pin_message(self, chat_id: str, message_id: str) -> bool:
+        """Pin a message in its channel. Best-effort — needs Manage Messages."""
+        if not self._client:
+            return False
+        try:
+            channel = self._client.get_channel(int(chat_id))
+            if not channel:
+                channel = await self._client.fetch_channel(int(chat_id))
+            msg = await channel.fetch_message(int(message_id))
+            await msg.pin()
+            return True
+        except Exception as e:
+            logger.warning("[%s] Could not pin message %s in %s: %s", self.name, message_id, chat_id, e)
+            return False
+
+    async def find_channel_id_by_name(self, name: str) -> Optional[str]:
+        """Return the id of the first text channel matching ``name`` (case-insensitive)."""
+        if not self._client:
+            return None
+        target = (name or "").lstrip("#").strip().lower()
+        if not target:
+            return None
+        try:
+            for guild in self._client.guilds:
+                for channel in getattr(guild, "text_channels", []):
+                    if (channel.name or "").lower() == target:
+                        return str(channel.id)
+        except Exception as e:
+            logger.warning("[%s] Channel name lookup for %r failed: %s", self.name, name, e)
+        return None
 
     async def _send_file_attachment(
         self,

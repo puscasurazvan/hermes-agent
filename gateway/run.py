@@ -5922,6 +5922,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # simply don't use kanban; this loop becomes a no-op.
         asyncio.create_task(self._kanban_dispatcher_watcher())
 
+        # Start background kanban dashboard — maintains one pinned, auto-
+        # updating board-status message in a configured channel. Opt-in via
+        # `kanban.dashboard.enabled` (default off); a no-op when disabled.
+        asyncio.create_task(self._kanban_dashboard_watcher())
+
         # Start background reconnection watcher for platforms that failed at startup
         if self._failed_platforms:
             logger.info(
